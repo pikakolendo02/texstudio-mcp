@@ -167,7 +167,7 @@ function execTool(name, args) {
         var range = new QDocumentCursor(ed.document(), a.start_line, a.start_column || 0);
         range.moveTo(a.end_line, endCol, cursorEnums.KeepAnchor);
         range.replaceSelectedText(String(a.text));
-        try { ed.cursor = range; } catch (e) {}
+        ed.cursor = range;
         return "ok";
     }
 

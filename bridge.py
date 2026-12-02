@@ -51,8 +51,6 @@ for stale in STATE_DIR.glob("res_*.json"):
     stale.unlink(missing_ok=True)
 for stale in STATE_DIR.glob(".job.*.tmp"):
     stale.unlink(missing_ok=True)
-for stale in STATE_DIR.glob(".res.*.tmp"):
-    stale.unlink(missing_ok=True)
 
 # A stable token across daemon restarts and reboots. Override with
 # TXS_BRIDGE_TOKEN; otherwise reuse the persisted value or create one once.
@@ -71,13 +69,14 @@ JOB_FILE = STATE_DIR / "job.json"
 
 # One in-flight TeXstudio call at a time. TeXstudio's macro polls serially.
 JOBS: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+PENDING: dict[str, asyncio.Future[Any]] = {}
+CANCELLED: set[str] = set()
 CALL_LOCK = asyncio.Lock()
 
 mcp = FastMCP(
     "texstudio-bridge",
     host=HOST,
     port=PORT,
-    stateless_http=True,
     instructions=(
         "Tools execute inside the running TeXstudio instance and operate on the "
         "current editor buffer. They see unsaved changes, the current selection "
@@ -294,31 +293,26 @@ async def next_job(request: Request) -> JSONResponse:
             job = await asyncio.wait_for(JOBS.get(), timeout=remaining)
         except asyncio.TimeoutError:
             return JSONResponse({"idle": True})
+        if job["id"] in CANCELLED:
+            CANCELLED.discard(job["id"])
+            continue
         return JSONResponse(job)
 
 
 async def post_result(request: Request) -> JSONResponse:
-    """Result callback used by the legacy HTTP-polling macro.
-
-    Delivers through the same res_<id>.json file that call_texstudio watches,
-    so both macro variants (file polling and HTTP) resolve calls the same way.
-    """
+    """Result callback used by the TeXstudio macro."""
     try:
         payload = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
 
     job_id = str(payload.get("id", ""))
-    if not job_id or any(
-        c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
-        for c in job_id
-    ):
-        return JSONResponse({"ok": False, "error": "bad id"}, status_code=400)
-
-    res_file = STATE_DIR / f"res_{job_id}.json"
-    tmp_file = STATE_DIR / f".res.{job_id}.tmp"
-    tmp_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp_file, res_file)
+    future = PENDING.get(job_id)
+    if future is not None and not future.done():
+        if payload.get("error"):
+            future.set_exception(RuntimeError(str(payload["error"])))
+        else:
+            future.set_result(payload.get("result"))
     return JSONResponse({"ok": True})
 
 

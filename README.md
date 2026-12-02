@@ -212,3 +212,7 @@ TeXstudio macro through the file protocol. Expected output ends with `PASS`.
   whitelisted tools above.
 - The macro runs at TeXstudio startup. To stop it, disable the macro and
   restart TeXstudio (there is no clean unregister API).
+
+## License
+
+[MIT](LICENSE)

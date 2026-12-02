@@ -202,3 +202,7 @@ TeXstudio 宏。预期输出以 `PASS` 结尾。
   守护进程只会转发上面白名单里的工具。
 - 宏随 TeXstudio 启动运行。要停止它：禁用宏并重启 TeXstudio
   （没有干净的注销 API）。
+
+## 许可证
+
+[MIT](LICENSE)
