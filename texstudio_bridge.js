@@ -12,9 +12,21 @@
  * On first run TeXstudio asks for read/write/command privileges.
  * Choose "Yes, allow all calls it will ever make" (once per script hash).
  *
- * The script long-polls the local bridge daemon, executes one tool call,
- * posts the result, and repeats. It does not touch the AI chat or the
+ * The script polls /tmp/txs_bridge/job.json, executes one tool call,
+ * writes res_<id>.json, and repeats. It does not touch the AI chat or the
  * configured AI provider.
+ *
+ * Cursor access on TeXstudio 4.x (QJSEngine):
+ *   `ed.cursor` is a QVariant, so calling lineNumber()/moveTo() on it fails,
+ *   and `ed.cursor = c` throws "Cannot assign QObject* to QDocumentCursor".
+ *   `new QDocumentCursor(ed.cursor)` unwraps it into a real cursor object.
+ *   To assign a cursor back, use QDocument::cursor(line, column[, lineTo,
+ *   columnTo]), which returns a by-value cursor (QVariant) that QJSEngine
+ *   can write to ed.cursor.
+ *
+ * Do NOT use the script's global `cursor` from a background timer:
+ *   TeXstudio constructs it from a stack-local object in scriptengine::run(),
+ *   so it dangles after run() returns (using it crashes TeXstudio).
  */
 
 var STATE_DIR = "/tmp/txs_bridge";
@@ -35,8 +47,8 @@ function stopBridge() {
 }
 
 function resolveEditor() {
-    // currentEditor is focus-dependent: when the Cherry browser or another
-    // window has focus, TeXstudio can return null even with a document open.
+    // currentEditor is focus-dependent: when the browser or another window
+    // has focus, TeXstudio can return null even with a document open.
     // Fall back to the document manager's current editor.
     var ed = app.currentEditor;
     if (typeof ed === "function") ed = ed();
@@ -74,11 +86,45 @@ function requireEditor() {
     return ed;
 }
 
+// A snapshot of the editor's current cursor as a real QDocumentCursor object
+// whose Q_INVOKABLE methods can be called.
+function editorCursor(ed) {
+    try {
+        var copy = new QDocumentCursor(ed.cursor);
+        if (copy && typeof copy.lineNumber === "function") {
+            var line = copy.lineNumber();
+            if (typeof line === "number" && line >= 0) return copy;
+        }
+    } catch (e) {}
+
+    throw new Error("cannot access the editor cursor (TeXstudio 4.x script API)");
+}
+
+// Write a cursor back to the editor. QJSEngine cannot assign a JS
+// QDocumentCursor wrapper to the by-value QEditor.cursor property, but
+// QDocument::cursor() returns a cursor by value (QVariant), which works.
+function writeEditorCursor(ed, c) {
+    var line = c.lineNumber();
+    var column = c.columnNumber();
+    if (c.hasSelection()) {
+        ed.cursor = ed.document().cursor(c.anchorLineNumber(), c.anchorColumnNumber(),
+                                         line, column);
+    } else {
+        ed.cursor = ed.document().cursor(line, column);
+    }
+}
+
 function checkLine(ed, line) {
     var count = ed.document().lineCount();
     if (typeof line !== "number" || line < 0 || line >= count) {
         throw new Error("line out of range: " + line + " (0.." + (count - 1) + ")");
     }
+}
+
+function endColumnFor(ed, line, endColumn) {
+    return (endColumn === undefined || endColumn === null)
+        ? ed.text(line).length
+        : endColumn;
 }
 
 function execTool(name, args) {
@@ -115,15 +161,15 @@ function execTool(name, args) {
     var ed = requireEditor();
 
     if (name === "get_text") return ed.text();
-    if (name === "get_selection") return ed.cursor.selectedText();
+    if (name === "get_selection") return editorCursor(ed).selectedText();
 
     if (name === "get_cursor_position") {
-        var c = ed.cursor;
+        var cur = editorCursor(ed);
         return {
-            line: c.lineNumber(),
-            column: c.columnNumber(),
-            anchorLine: c.anchorLineNumber(),
-            anchorColumn: c.anchorColumnNumber()
+            line: cur.lineNumber(),
+            column: cur.columnNumber(),
+            anchorLine: cur.anchorLineNumber(),
+            anchorColumn: cur.anchorColumnNumber()
         };
     }
 
@@ -141,33 +187,26 @@ function execTool(name, args) {
 
     if (name === "set_cursor") {
         checkLine(ed, a.line);
-        var c1 = new QDocumentCursor(ed.document(), a.line, a.column || 0);
-        ed.cursor = c1;
+        var move = editorCursor(ed);
+        move.moveTo(a.line, a.column || 0);
+        writeEditorCursor(ed, move);
         return "ok";
     }
 
     if (name === "set_selection") {
         checkLine(ed, a.start_line);
         checkLine(ed, a.end_line);
-        var endColumn = (a.end_column === undefined || a.end_column === null)
-            ? ed.text(a.end_line).length
-            : a.end_column;
-        var c2 = new QDocumentCursor(ed.document(), a.start_line, a.start_column || 0);
-        c2.moveTo(a.end_line, endColumn, cursorEnums.KeepAnchor);
-        ed.cursor = c2;
+        var select = editorCursor(ed);
+        select.select(a.start_line, a.start_column || 0,
+                      a.end_line, endColumnFor(ed, a.end_line, a.end_column));
+        writeEditorCursor(ed, select);
         return "ok";
     }
 
-    if (name === "replace_range") {
-        checkLine(ed, a.start_line);
-        checkLine(ed, a.end_line);
-        var endCol = (a.end_column === undefined || a.end_column === null)
-            ? ed.text(a.end_line).length
-            : a.end_column;
-        var range = new QDocumentCursor(ed.document(), a.start_line, a.start_column || 0);
-        range.moveTo(a.end_line, endCol, cursorEnums.KeepAnchor);
-        range.replaceSelectedText(String(a.text));
-        ed.cursor = range;
+    if (name === "replace_selected_text") {
+        var replace = editorCursor(ed);
+        replace.replaceSelectedText(String(a.text));
+        writeEditorCursor(ed, replace);
         return "ok";
     }
 
@@ -178,16 +217,20 @@ function execTool(name, args) {
         if (column < 0 || column > lineText.length) {
             throw new Error("column out of range: " + column);
         }
-        var c = new QDocumentCursor(ed.document(), a.line, column);
-        c.insertText(String(a.text));
-        try { ed.cursor = c; } catch (e) {}
+        var insertCursor = new QDocumentCursor(ed.document(), a.line, column);
+        insertCursor.insertText(String(a.text));
+        writeEditorCursor(ed, insertCursor);
         return "ok";
     }
 
-    if (name === "replace_selected_text") {
-        // QDocumentCursor::replaceSelectedText is Q_INVOKABLE and shares
-        // the editor's cursor handle, so it edits the live document.
-        ed.cursor.replaceSelectedText(String(a.text));
+    if (name === "replace_range") {
+        checkLine(ed, a.start_line);
+        checkLine(ed, a.end_line);
+        var range = new QDocumentCursor(ed.document(), a.start_line, a.start_column || 0);
+        range.moveTo(a.end_line, endColumnFor(ed, a.end_line, a.end_column),
+                     cursorEnums.KeepAnchor);
+        range.replaceSelectedText(String(a.text));
+        writeEditorCursor(ed, range);
         return "ok";
     }
 
